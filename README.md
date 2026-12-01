@@ -11,6 +11,7 @@ Diablo II Resurrected `.sprite` 精灵编辑器（Python + Tkinter，自绘 Wind
 - 变换与滤镜：旋转、翻转、色相/饱和度调整
 - 导出：主区域导出全部帧（帧条带 PNG），箭头菜单导出当前帧
 - 双主题（暗夜琥珀 / 雾白浅色），切换后保留文档状态并持久化到 `%APPDATA%\SpriteEdit\settings.json`
+- 多语言界面（简体中文 / English / 한국어），默认简体中文，可在「视图 → 语言」中切换并即时生效
 - 目录侧栏、拖放打开、撤销栈
 
 ## 运行

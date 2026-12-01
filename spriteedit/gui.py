@@ -16,10 +16,44 @@ from tkinter import filedialog, font as tkfont, ttk
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 import d2rsprite as sp
+import i18n
 
 APP_NAME = "SpriteEdit"
 APP_TITLE = "SpriteEdit — Diablo II Resurrected Sprite Editor"
 APP_VERSION = "2.0-py"
+
+
+class TrLabel(tk.Label):
+    """按当前语言自动翻译 text 的标签（含后续 configure 更新）。"""
+
+    def __init__(self, master=None, cnf=None, **kw):
+        kw = dict(cnf or {}, **kw)
+        if isinstance(kw.get("text"), str):
+            kw["text"] = i18n.t(kw["text"])
+        super().__init__(master, **kw)
+
+    def configure(self, cnf=None, **kw):
+        if isinstance(kw.get("text"), str):
+            kw["text"] = i18n.t(kw["text"])
+        return super().configure(cnf, **kw)
+
+    config = configure
+
+
+class TrMenu(tk.Menu):
+    """按当前语言翻译菜单项标签。"""
+
+    @staticmethod
+    def _tr(kw):
+        if isinstance(kw.get("label"), str):
+            kw["label"] = i18n.t(kw["label"])
+        return kw
+
+    def add_command(self, cnf=None, **kw):
+        return super().add_command(cnf or {}, **self._tr(kw))
+
+    def add_cascade(self, cnf=None, **kw):
+        return super().add_cascade(cnf or {}, **self._tr(kw))
 
 # 字号令牌（pt）：按钮正文与提示/状态文案
 UI_BODY_PT = 10
@@ -646,7 +680,7 @@ class PillButton(tk.Canvas):
         disabled_fg = PILL_DISABLED_FG if disabled_fg is None else disabled_fg
         self._font = tkfont.Font(font=font or ("Segoe UI", 10))
         self._icon_font = tkfont.Font(font=icon_font) if icon_font else None
-        self.text = text
+        self.text = i18n.t(text)
         self.icon = icon if icon and self._icon_font else None
         self.command = command
         self.fg = fg
@@ -769,7 +803,7 @@ class FluentButton(tk.Canvas):
                  dropdown=None):
         self._font = tkfont.Font(font=font or ("Segoe UI", 10))
         self._icon_font = tkfont.Font(font=icon_font) if icon_font else None
-        self.text = text
+        self.text = i18n.t(text)
         self.icon = icon if icon and self._icon_font else None
         self.command = command
         self.dropdown = dropdown
@@ -838,6 +872,7 @@ class FluentButton(tk.Canvas):
         return width - round(self.ARROW_ZONE * self._scale)
 
     def set_text(self, text: str) -> None:
+        text = i18n.t(text)
         if text != self.text:
             self.text = text
             if not self.stretch:
@@ -1111,10 +1146,14 @@ class MenuPopup(tk.Toplevel):
         body = tk.Frame(self, bg=MENU_BG)
         body.pack(fill="both", expand=True, padx=1, pady=1)
 
+        self._submenu: MenuPopup | None = None
+        self._submenu_index: int | None = None
+
         entries: list = []
         last = menu.index("end")
         for index in range((last + 1) if last is not None else 0):
-            if menu.type(index) == "separator":
+            kind = menu.type(index)
+            if kind == "separator":
                 entries.append(None)
             else:
                 entries.append((
@@ -1122,6 +1161,7 @@ class MenuPopup(tk.Toplevel):
                     menu.entrycget(index, "accelerator"),
                     menu.entrycget(index, "state"),
                     index,
+                    kind,
                 ))
 
         labels = [entry[0] for entry in entries if entry]
@@ -1141,12 +1181,15 @@ class MenuPopup(tk.Toplevel):
                     x=self.PAD_X, y=self.SEP_H // 2,
                     relwidth=1.0, width=-(self.PAD_X * 2), height=1)
                 continue
-            text, accelerator, state, index = entry
+            text, accelerator, state, index, kind = entry
             enabled = state != "disabled"
+            has_sub = kind == "cascade"
+            if has_sub:
+                text += "  ›"
             row = tk.Frame(body, bg=MENU_BG, height=self.ROW_H)
             row.pack(fill="x")
             row.pack_propagate(False)
-            label = tk.Label(
+            label = TrLabel(
                 row, text=text, bg=MENU_BG,
                 fg=MENU_FG if enabled else MENU_DISABLED,
                 font=(self.app.menu_font, 11), anchor="w",
@@ -1154,7 +1197,7 @@ class MenuPopup(tk.Toplevel):
             label.place(x=self.PAD_X, rely=0.45, anchor="w")
             widgets = [row, label]
             if accelerator:
-                acc = tk.Label(
+                acc = TrLabel(
                     row, text=accelerator, bg=MENU_BG,
                     fg=MENU_HINT if enabled else MENU_DISABLED_HINT,
                     font=(self.app.menu_font, 11), anchor="e",
@@ -1162,11 +1205,54 @@ class MenuPopup(tk.Toplevel):
                 acc.place(relx=1.0, x=-self.PAD_X, rely=0.45, anchor="e")
                 widgets.append(acc)
             for widget in widgets:
-                widget.bind("<Enter>", lambda e, ws=widgets: self._highlight(ws, True))
+                widget.bind("<Enter>",
+                            lambda e, ws=widgets, i=index, r=row, s=has_sub:
+                            self._on_row_enter(ws, i, r, s))
                 widget.bind("<Leave>", lambda e, ws=widgets: self._highlight(ws, False))
                 if enabled:
-                    widget.bind("<ButtonRelease-1>",
-                                lambda e, i=index: self._invoke(i))
+                    if has_sub:
+                        widget.bind("<ButtonRelease-1>",
+                                    lambda e, i=index, r=row: self._open_submenu(i, r))
+                    else:
+                        widget.bind("<ButtonRelease-1>",
+                                    lambda e, i=index: self._invoke(i))
+
+    def _on_row_enter(self, widgets, index: int, row: tk.Frame,
+                      has_sub: bool) -> None:
+        self._highlight(widgets, True)
+        if index != self._submenu_index:
+            self._close_submenu()
+        if has_sub:
+            self._open_submenu(index, row)
+
+    def _open_submenu(self, index: int, row: tk.Frame) -> None:
+        if self._submenu is not None and self._submenu_index == index:
+            return
+        self._close_submenu()
+        try:
+            name = self.menu.entrycget(index, "menu")
+            sub_menu = self.menu.nametowidget(name)
+        except (tk.TclError, KeyError):
+            return
+        popup = MenuPopup(self.app, sub_menu)
+        popup.show(row.winfo_rootx() + self.winfo_width() - 6,
+                   row.winfo_rooty() - 4)
+        self._submenu = popup
+        self._submenu_index = index
+
+    def _close_submenu(self) -> None:
+        popup = self._submenu
+        self._submenu = None
+        self._submenu_index = None
+        if popup is not None:
+            try:
+                popup.destroy()
+            except tk.TclError:
+                pass
+
+    def destroy(self) -> None:
+        self._close_submenu()
+        super().destroy()
 
     def _highlight(self, widgets, on: bool) -> None:
         color = MENU_HOVER if on else MENU_BG
@@ -1326,11 +1412,11 @@ class FrameStrip(tk.Frame):
         current = min(self.app.current_frame, count - 1)
         body_h = self.HEIGHT - 1
         center_y = body_h // 2
-        self.header.create_text(17, center_y, text="帧", anchor="w",
+        self.header.create_text(17, center_y, text=i18n.t("帧"), anchor="w",
                                 fill=TEXT, font=(self.app.ui_font, 10))
         frame_text = f"{current + 1} / {count}"
         if len(self.app.selected_frames) > 1:
-            frame_text += f" 选{len(self.app.selected_frames)}"
+            frame_text += i18n.t(" 选{0}").format(len(self.app.selected_frames))
         self.header.create_text(42, center_y + 1, text=frame_text,
                                 anchor="w", fill=TEXT_TERTIARY,
                                 font=(self.app.ui_font, 9))
@@ -1396,7 +1482,7 @@ class FrameStrip(tk.Frame):
         hover = self._hover == ("add", 0) or self._pressed_add
         self.view.create_text(x + self.THUMB // 2,
                               self.PAD_TOP + self.NUM_H // 2,
-                              text="导入", anchor="center",
+                              text=i18n.t("导入"), anchor="center",
                               fill=ACCENT if hover else TEXT_TERTIARY,
                               font=(self.app.ui_font, 8))
         _round_rect(self.view, x, y, x + self.THUMB - 1, y + self.THUMB - 1, 4,
@@ -1445,20 +1531,31 @@ class FrameStrip(tk.Frame):
     def _build_context_menu(self, target):
         menu = self.app._menu(self)
         kind, index = target
-        insert_at = index + 1 if kind == "frame" else index
-        menu.add_command(
-            label="删除当前帧",
-            state="disabled" if self.app.frame_count <= 1 else "normal",
-            command=lambda i=index: self.app.delete_frame(i),
-        )
-        menu.add_command(
-            label="导入当前帧",
-            command=lambda i=index: self.app.import_frame_into(i),
-        )
-        menu.add_command(
-            label="插入空白帧",
-            command=lambda i=insert_at: self.app.insert_blank_frame(i),
-        )
+        if kind == "frame":
+            # 缩略图：只提供删除与替换
+            selected = self.app.selected_frames
+            multi = len(selected) > 1 and index in selected
+            targets = sorted(selected) if multi else [index]
+            menu.add_command(
+                label=f"删除选中的 {len(targets)} 帧" if multi else "删除帧",
+                state="disabled" if self.app.frame_count - len(targets) < 1 else "normal",
+                command=(lambda t=targets: self.app.delete_frames(t)) if multi
+                else (lambda i=index: self.app.delete_frame(i)),
+            )
+            menu.add_command(
+                label="替换帧",
+                command=lambda i=index: self.app.import_frame_into(i),
+            )
+        else:
+            # 缩略图之间的空隙：在当前位置插入
+            menu.add_command(
+                label="空白帧",
+                command=lambda i=index: self.app.insert_blank_frame(i),
+            )
+            menu.add_command(
+                label="导入帧",
+                command=lambda i=index: self.app.insert_imported_frame(i),
+            )
         return menu
 
     def _on_context(self, event):
@@ -1675,6 +1772,7 @@ class CircleNavButton(tk.Canvas):
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
+        self._language_pref = _load_language_pref()
         self.ui_font = _pick_font(root, ["Microsoft YaHei UI", "微软雅黑",
                                          "Segoe UI Variable Text", "Segoe UI"])
         self.display_font = _pick_font(root, ["Microsoft YaHei UI", "微软雅黑",
@@ -1850,7 +1948,7 @@ class App:
         style.configure("TSeparator", background=BORDER)
 
     def _menu(self, parent: tk.Misc) -> tk.Menu:
-        return tk.Menu(parent, tearoff=0)
+        return TrMenu(parent, tearoff=0)
 
     def _build_menu(self) -> None:
         bar = tk.Frame(self.root, bg=MENU_BG)
@@ -1894,6 +1992,13 @@ class App:
         view.add_separator()
         view.add_command(label="切换主题", accelerator="Ctrl+T",
                          command=self.toggle_theme)
+        view.add_separator()
+        language = self._menu(view)
+        for code, name in i18n.LANGUAGES.items():
+            mark = "✓ " if code == self._language_pref else "   "
+            language.add_command(label=mark + name,
+                                 command=lambda c=code: self.set_language(c))
+        view.add_cascade(label="语言", menu=language)
 
         help_menu = self._menu(bar)
         help_menu.add_command(label="关于 SpriteEdit", command=self.show_about)
@@ -1921,7 +2026,7 @@ class App:
 
         self.crumb_font = tkfont.Font(font=(self.ui_font, 10))
         self._folder_parts: list[str] = []
-        self.folder_crumb = tk.Label(
+        self.folder_crumb = TrLabel(
             bar, text="", bg=MENU_BG, fg=MENU_HINT, font=(self.ui_font, 10),
             anchor="w", justify="left",
         )
@@ -1931,7 +2036,7 @@ class App:
         tk.Frame(self.root, bg=MENU_BORDER, height=1).pack(side="top", fill="x")
 
     def _menubar_button(self, parent: tk.Misc, text: str, menu: tk.Menu) -> None:
-        button = tk.Label(
+        button = TrLabel(
             parent, text=text, bg=MENU_BG, fg=MENU_FG,
             font=(self.menu_font, 11, "bold"), padx=12, pady=3, bd=0,
         )
@@ -2000,7 +2105,8 @@ class App:
             top = event.widget.winfo_toplevel()
         except tk.TclError:
             return
-        if top is popup:
+        # 子菜单也是 MenuPopup，点击子菜单内部同样视为“菜单内”
+        if isinstance(top, MenuPopup):
             return
         if event.widget in self._menubar_buttons:
             return
@@ -2072,10 +2178,10 @@ class App:
         )
         self.lock_btn.pack(side="left", padx=(0, 10))
 
-        tk.Label(right, text="帧数", bg=BG, fg=TEXT_SECONDARY,
+        TrLabel(right, text="帧数", bg=BG, fg=TEXT_SECONDARY,
                  font=(self.ui_font, UI_HINT_PT)).pack(side="left")
         self.frames_var = tk.StringVar(value="—")
-        self.frames_label = tk.Label(
+        self.frames_label = TrLabel(
             right, textvariable=self.frames_var, bg=BG, fg=TEXT,
             width=3, anchor="w", font=(self.ui_font, 10, "bold"),
         )
@@ -2108,11 +2214,11 @@ class App:
             state="normal",
         )
         self._empty_title = self.canvas.create_text(
-            0, 0, text="打开一个 .sprite 文件开始编辑",
+            0, 0, text=i18n.t("打开一个 .sprite 文件开始编辑"),
             fill=EMPTY_TITLE, font=(self.display_font, 15, "bold"), state="normal",
         )
         self._empty_hint = self.canvas.create_text(
-            0, 0, text="Ctrl+O 打开　·　双击左侧文件　·　支持拖放",
+            0, 0, text=i18n.t("Ctrl+O 打开　·　双击左侧文件　·　支持拖放"),
             fill=EMPTY_HINT, font=(self.ui_font, UI_HINT_PT), state="normal",
         )
 
@@ -2144,10 +2250,10 @@ class App:
         self.zoom_box.bind("<Configure>", lambda _e: self._paint_zoom_box())
 
         if self.has_icon_font:
-            tk.Label(self.zoom_box, text="\uE71E", bg=SURFACE, fg=TEXT_TERTIARY,
+            TrLabel(self.zoom_box, text="\uE71E", bg=SURFACE, fg=TEXT_TERTIARY,
                      font=(self.icon_font, 8)).place(x=10, rely=0.5, anchor="w")
         else:
-            tk.Label(self.zoom_box, text="缩放", bg=SURFACE, fg=TEXT_SECONDARY,
+            TrLabel(self.zoom_box, text="缩放", bg=SURFACE, fg=TEXT_SECONDARY,
                      font=(self.ui_font, UI_HINT_PT)).place(x=10, rely=0.5, anchor="w")
 
         self.zoom_var = tk.DoubleVar(value=100)
@@ -2156,7 +2262,7 @@ class App:
             command=self._on_zoom_slide, width=84, height=24, bg=SURFACE,
         )
         self.zoom_scale.place(x=32, rely=0.5, anchor="w")
-        self.zoom_label = tk.Label(self.zoom_box, text="100%", bg=SURFACE, fg=TEXT,
+        self.zoom_label = TrLabel(self.zoom_box, text="100%", bg=SURFACE, fg=TEXT,
                                    width=5, anchor="w",
                                    font=(self.ui_font, UI_HINT_PT))
         self.zoom_label.place(x=122, rely=0.5, anchor="w")
@@ -2242,7 +2348,7 @@ class App:
 
         header = tk.Frame(side, bg=SIDEBAR_BG)
         header.pack(fill="x", padx=(14, 10), pady=(14, 8))
-        tk.Label(header, text="目录", bg=SIDEBAR_BG, fg=TEXT,
+        TrLabel(header, text="目录", bg=SIDEBAR_BG, fg=TEXT,
                  font=(self.display_font, 11, "bold"), anchor="w").pack(side="left")
 
         icon_font = (self.icon_font, 10) if self.has_icon_font else None
@@ -2269,7 +2375,7 @@ class App:
         bottom = tk.Frame(side, bg=SIDEBAR_BG)
         bottom.pack(side="bottom", fill="x", padx=14, pady=(0, 10))
         tk.Frame(bottom, bg=STROKE, height=1).pack(fill="x", pady=(0, 8))
-        self.folder_hint = tk.Label(
+        self.folder_hint = TrLabel(
             bottom, text="双击打开　·　支持拖放", bg=SIDEBAR_BG, fg=SIDEBAR_HINT,
             font=(self.ui_font, UI_HINT_PT), anchor="w",
         )
@@ -2307,7 +2413,7 @@ class App:
     def choose_folder(self) -> None:
         folder = filedialog.askdirectory(
             parent=self.root,
-            title="选择目录",
+            title=i18n.t("选择目录"),
             initialdir=self.folder or self.last_dir,
         )
         if folder:
@@ -2384,12 +2490,12 @@ class App:
             self.list_scroll.set(*canvas.yview())
         if not rows:
             if not self.folder or not os.path.isdir(self.folder):
-                canvas.create_text(14, 20, anchor="nw", text="未选择目录",
+                canvas.create_text(14, 20, anchor="nw", text=i18n.t("未选择目录"),
                                    fill=TEXT_TERTIARY, font=(self.ui_font, 10))
-                canvas.create_text(14, 46, anchor="nw", text="点击「打开」选择文件或文件夹",
+                canvas.create_text(14, 46, anchor="nw", text=i18n.t("点击「打开」选择文件或文件夹"),
                                    fill=TEXT_TERTIARY, font=(self.ui_font, UI_HINT_PT))
             else:
-                canvas.create_text(14, 20, anchor="nw", text="该目录下没有可显示的文件",
+                canvas.create_text(14, 20, anchor="nw", text=i18n.t("该目录下没有可显示的文件"),
                                    fill=TEXT_TERTIARY, font=(self.ui_font, UI_HINT_PT))
             return
         chevron_font = (self.icon_font, 8) if self.has_icon_font else (self.ui_font, 10)
@@ -2682,17 +2788,17 @@ class App:
         bar = tk.Frame(self.root, bg=STATUS_BG, height=32)
         bar.pack(side="bottom", fill="x")
         bar.pack_propagate(False)
-        self.size_label = tk.Label(bar, text="未加载图像", bg=STATUS_BG,
+        self.size_label = TrLabel(bar, text="未加载图像", bg=STATUS_BG,
                                    fg=TEXT_SECONDARY, font=(self.ui_font, UI_HINT_PT),
                                    anchor="w")
         self.size_label.pack(side="left", padx=16)
-        self.frame_label = tk.Label(bar, text="", bg=STATUS_BG, fg=TEXT_TERTIARY,
+        self.frame_label = TrLabel(bar, text="", bg=STATUS_BG, fg=TEXT_TERTIARY,
                                     font=(self.ui_font, UI_HINT_PT), anchor="w")
         self.frame_label.pack(side="left", padx=(16, 10))
-        self.notice_label = tk.Label(bar, text="", bg=STATUS_BG, fg=ACCENT,
+        self.notice_label = TrLabel(bar, text="", bg=STATUS_BG, fg=ACCENT,
                                      font=(self.ui_font, UI_HINT_PT), anchor="e")
         self.notice_label.pack(side="right", padx=16)
-        self.path_label = tk.Label(bar, text="", bg=STATUS_BG, fg=TEXT_TERTIARY,
+        self.path_label = TrLabel(bar, text="", bg=STATUS_BG, fg=TEXT_TERTIARY,
                                    font=(self.ui_font, UI_HINT_PT), anchor="e")
         self.path_label.pack(side="right", padx=8)
 
@@ -3027,6 +3133,18 @@ class App:
     def toggle_theme(self) -> None:
         self.set_theme("light" if THEME_NAME == "amber" else "amber")
 
+    def set_language(self, code: str) -> None:
+        """切换界面语言并立即重建界面（保留当前文档）。"""
+        if code == self._language_pref:
+            return
+        self._language_pref = code
+        _save_settings(language=code)
+        i18n.set_language(code)
+        self._close_menubar_menu()
+        shown = i18n.LANGUAGES[i18n.get_language()]
+        self.root.after(10, lambda: self._rebuild_ui(
+            notice=f"{i18n.t('语言')}: {shown}"))
+
     def set_theme(self, name: str) -> None:
         if name not in THEMES or name == THEME_NAME:
             return
@@ -3035,8 +3153,8 @@ class App:
         _save_theme_pref(name)
         self.root.after(10, self._rebuild_ui)
 
-    def _rebuild_ui(self) -> None:
-        """切换主题后按新令牌重建界面，保留当前文档状态。"""
+    def _rebuild_ui(self, notice: str | None = None) -> None:
+        """切换主题或语言后重建界面，保留当前文档状态。"""
         for attr in ("_render_job", "_status_job"):
             job = getattr(self, attr, None)
             if job:
@@ -3068,7 +3186,8 @@ class App:
         self.zoom_var.set(percent)
         self.zoom_label.configure(text=f"{percent}%")
         self._render()
-        self._notice(f"已切换为{THEME_LABELS[THEME_NAME]}主题")
+        self._notice(notice or i18n.t("已切换为{0}主题").format(
+            i18n.t(THEME_LABELS[THEME_NAME])))
         self.root.after(30, lambda: _apply_window_style(
             self.root, dark_title=THEME_NAME == "amber"))
 
@@ -3211,16 +3330,16 @@ class App:
         dialog = tk.Toplevel(self.root)
         dialog.withdraw()
         dialog.configure(bg=BG)
-        dialog.title(title)
+        dialog.title(i18n.t(title))
         dialog.resizable(False, False)
         dialog.transient(self.root)
         result = {"value": False}
 
         body = tk.Frame(dialog, bg=BG, padx=24, pady=22)
         body.pack(fill="both", expand=True)
-        tk.Label(body, text=title, bg=BG, fg=TEXT,
+        TrLabel(body, text=title, bg=BG, fg=TEXT,
                  font=(self.display_font, 13, "bold"), anchor="w").pack(fill="x")
-        tk.Label(body, text=message, bg=BG, fg=TEXT_SECONDARY,
+        TrLabel(body, text=message, bg=BG, fg=TEXT_SECONDARY,
                  font=(self.ui_font, 10), justify="left", wraplength=380,
                  anchor="w").pack(fill="x", pady=(8, 20))
         row = tk.Frame(body, bg=BG)
@@ -3257,7 +3376,7 @@ class App:
         dialog = tk.Toplevel(self.root)
         dialog.withdraw()
         dialog.configure(bg=BG)
-        dialog.title(title)
+        dialog.title(i18n.t(title))
         dialog.resizable(False, False)
         dialog.transient(self.root)
 
@@ -3266,11 +3385,11 @@ class App:
         head = tk.Frame(body, bg=BG)
         head.pack(fill="x")
         if self.has_icon_font:
-            tk.Label(head, text=glyph, bg=BG, fg=color,
+            TrLabel(head, text=glyph, bg=BG, fg=color,
                      font=(self.icon_font, 14)).pack(side="left", padx=(0, 10))
-        tk.Label(head, text=title, bg=BG, fg=TEXT,
+        TrLabel(head, text=title, bg=BG, fg=TEXT,
                  font=(self.display_font, 13, "bold"), anchor="w").pack(side="left")
-        tk.Label(body, text=message, bg=BG, fg=TEXT_SECONDARY,
+        TrLabel(body, text=message, bg=BG, fg=TEXT_SECONDARY,
                  font=(self.ui_font, 10), justify="left", wraplength=380,
                  anchor="w").pack(fill="x", pady=(8, 20))
         ok_btn = FluentButton(body, "确定", dialog.destroy, variant="accent",
@@ -3289,7 +3408,7 @@ class App:
 
     # ------------------------------------------------------------------ file ops
     def _ask_open(self, types, multiple: bool = False):
-        options = dict(title="打开", filetypes=types, initialdir=self.last_dir)
+        options = dict(title=i18n.t("打开"), filetypes=types, initialdir=self.last_dir)
         try:
             if multiple:
                 paths = filedialog.askopenfilenames(parent=self.root, **options)
@@ -3311,7 +3430,7 @@ class App:
     def _ask_save(self, types, default_ext: str, initial: str = ""):
         path = filedialog.asksaveasfilename(
             parent=self.root,
-            title="保存",
+            title=i18n.t("保存"),
             filetypes=types,
             defaultextension=default_ext,
             initialfile=initial,
@@ -3427,9 +3546,9 @@ class App:
 
         body = tk.Frame(dialog, bg=BG, padx=24, pady=22)
         body.pack(fill="both", expand=True)
-        tk.Label(body, text="新建 .sprite 文件", bg=BG, fg=TEXT,
+        TrLabel(body, text="新建 .sprite 文件", bg=BG, fg=TEXT,
                  font=(self.display_font, 14, "bold"), anchor="w").pack(anchor="w")
-        tk.Label(body, text="设置单帧尺寸与帧数（初始为全透明），也可从图片直接新建。", bg=BG,
+        TrLabel(body, text="设置单帧尺寸与帧数（初始为全透明），也可从图片直接新建。", bg=BG,
                  fg=TEXT_SECONDARY, font=(self.ui_font, 10),
                  anchor="w").pack(anchor="w", pady=(4, 16))
 
@@ -3442,12 +3561,12 @@ class App:
             ("height", "高度", default_h, "px"),
             ("frames", "帧数", default_f, "帧"),
         )):
-            tk.Label(form, text=label, bg=BG, fg=TEXT, width=6, anchor="w",
+            TrLabel(form, text=label, bg=BG, fg=TEXT, width=6, anchor="w",
                      font=(self.ui_font, 10)).grid(row=row_index, column=0, sticky="w", pady=6)
             var = tk.StringVar(value=str(value))
             entry = ttk.Entry(form, textvariable=var, width=14, font=(self.ui_font, 10))
             entry.grid(row=row_index, column=1, sticky="w", padx=(6, 8), pady=6)
-            tk.Label(form, text=unit, bg=BG, fg=TEXT_TERTIARY, font=(self.ui_font, UI_HINT_PT),
+            TrLabel(form, text=unit, bg=BG, fg=TEXT_TERTIARY, font=(self.ui_font, UI_HINT_PT),
                      anchor="w").grid(row=row_index, column=2, sticky="w")
             entries[key] = var
             if first_entry is None:
@@ -3462,15 +3581,15 @@ class App:
             font=(self.ui_font, UI_HINT_PT), height=30, pad_x=10,
         )
         pick_btn.pack(side="left")
-        tk.Label(pick_row, text="选择图片后直接创建并导入", bg=BG, fg=TEXT_TERTIARY,
+        TrLabel(pick_row, text="选择图片后直接创建并导入", bg=BG, fg=TEXT_TERTIARY,
                  font=(self.ui_font, UI_HINT_PT)).pack(side="left", padx=(10, 0))
 
-        error = tk.Label(body, text="", bg=BG, fg=DANGER, font=(self.ui_font, UI_HINT_PT), anchor="w")
+        error = TrLabel(body, text="", bg=BG, fg=DANGER, font=(self.ui_font, UI_HINT_PT), anchor="w")
         error.pack(fill="x", pady=(6, 0))
 
         def pick_image() -> None:
             path = filedialog.askopenfilename(
-                parent=dialog, title="选择图片新建精灵", filetypes=IMAGE_TYPES,
+                parent=dialog, title=i18n.t("选择图片新建精灵"), filetypes=IMAGE_TYPES,
                 initialdir=self.last_dir or "",
             )
             if not path:
@@ -3869,7 +3988,7 @@ class App:
         paths = self._ask_open(SPRITE_TYPES, multiple=True)
         if not paths:
             return
-        folder = filedialog.askdirectory(parent=self.root, title="选择导出目录",
+        folder = filedialog.askdirectory(parent=self.root, title=i18n.t("选择导出目录"),
                                          initialdir=self.last_dir)
         if not folder:
             return
@@ -3964,7 +4083,8 @@ class App:
         self._update_title()
         self._update_status()
         self.fit_to_window()
-        suffix = f"（全部 {self.frame_count} 帧）" if self.frame_count > 1 else ""
+        suffix = (i18n.t("（全部 {0} 帧）").format(self.frame_count)
+                  if self.frame_count > 1 else "")
         self._notice(f"已旋转 {degrees}°{suffix}", SUCCESS)
 
     def flip(self, direction: str) -> None:
@@ -3978,8 +4098,10 @@ class App:
         self._update_title()
         self._update_status()
         self._schedule_render(0)
-        suffix = f"（全部 {self.frame_count} 帧）" if self.frame_count > 1 else ""
-        self._notice(("已水平翻转" if direction == "h" else "已垂直翻转") + suffix, SUCCESS)
+        suffix = (i18n.t("（全部 {0} 帧）").format(self.frame_count)
+                  if self.frame_count > 1 else "")
+        base = "已水平翻转" if direction == "h" else "已垂直翻转"
+        self._notice(i18n.t(base) + suffix, SUCCESS)
 
     def _push_undo(self) -> None:
         if self.image is None:
@@ -4058,7 +4180,10 @@ class App:
         self._notice(f"已插入空白帧（{self.current_frame + 1} / {self.frame_count}）", SUCCESS)
 
     def delete_current_frame(self) -> None:
-        self.delete_frame(self.current_frame)
+        if len(self.selected_frames) > 1:
+            self.delete_frames(sorted(self.selected_frames))
+        else:
+            self.delete_frame(self.current_frame)
 
     def delete_frame(self, index: int) -> None:
         """删除指定帧；仅剩一帧时不允许删除。"""
@@ -4164,8 +4289,8 @@ class App:
             self.fit_to_window()
         else:
             self._schedule_render(0)
-        suffix = "当前帧" if self.frame_count > 1 else "图像"
-        self._notice(f"已旋转{suffix} {degrees}°", SUCCESS)
+        suffix = i18n.t("当前帧" if self.frame_count > 1 else "图像")
+        self._notice(i18n.t("已旋转{0} {1}°").format(suffix, degrees), SUCCESS)
 
     def flip_frame(self, direction: str) -> None:
         if self.image is None:
@@ -4179,8 +4304,9 @@ class App:
         self._update_title()
         self._update_status()
         self._schedule_render(0)
-        suffix = "当前帧" if self.frame_count > 1 else "图像"
-        self._notice(("已水平翻转" if direction == "h" else "已垂直翻转") + suffix, SUCCESS)
+        suffix = i18n.t("当前帧" if self.frame_count > 1 else "图像")
+        base = "已水平翻转" if direction == "h" else "已垂直翻转"
+        self._notice(i18n.t(base) + suffix, SUCCESS)
 
     def open_hsv(self, frame_only: bool = False) -> None:
         if self.image is None:
@@ -4200,8 +4326,9 @@ class App:
     def show_about(self) -> None:
         self.message(
             "关于 SpriteEdit",
-            "SpriteEdit 2.0\n\n"
-            "编辑 Diablo II Resurrected .sprite 精灵：\n"
+            "SpriteEdit 2.0\n"
+            "作者：七七\n\n"
+            ".sprite 精灵编辑器：\n"
             "• 读取 SpA1 v31（RGBA）与 v61（DXT5）\n"
             "• 保存 v31 并自动生成 .lowend.sprite\n"
             "• 帧条带导入 / 导出、旋转、翻转、色相调整",
@@ -4231,7 +4358,7 @@ class HsvEditor(tk.Toplevel):
 
         body = tk.Frame(self, bg=BG, padx=24, pady=22)
         body.pack(fill="both", expand=True)
-        tk.Label(body, text="色相 / 饱和度", bg=BG, fg=TEXT,
+        TrLabel(body, text="色相 / 饱和度", bg=BG, fg=TEXT,
                  font=(app.display_font, 14, "bold"), anchor="w").pack(anchor="w")
         if self.frame_only:
             scope = "当前帧"
@@ -4239,7 +4366,7 @@ class HsvEditor(tk.Toplevel):
             scope = "全部帧"
         else:
             scope = "当前图像"
-        tk.Label(body, text=f"实时预览，确认后应用到{scope}。", bg=BG, fg=TEXT_SECONDARY,
+        TrLabel(body, text=f"实时预览，确认后应用到{scope}。", bg=BG, fg=TEXT_SECONDARY,
                  font=(app.ui_font, 10), anchor="w").pack(anchor="w", pady=(4, 16))
 
         self._rows = {}
@@ -4250,12 +4377,12 @@ class HsvEditor(tk.Toplevel):
         ):
             row = tk.Frame(body, bg=BG)
             row.pack(fill="x", pady=6)
-            tk.Label(row, text=label, bg=BG, fg=TEXT, width=7, anchor="w",
+            TrLabel(row, text=label, bg=BG, fg=TEXT, width=7, anchor="w",
                      font=(app.ui_font, 10)).pack(side="left")
             scale = FlatSlider(row, getattr(self, key), from_=lo, to=hi,
                                command=lambda v, k=key: self._changed(k), width=190)
             scale.pack(side="left", padx=(4, 12))
-            value_label = tk.Label(row, text="0", bg=BG, fg=TEXT_TERTIARY, width=6,
+            value_label = TrLabel(row, text="0", bg=BG, fg=TEXT_TERTIARY, width=6,
                                    anchor="e", font=(app.ui_font, 10))
             value_label.pack(side="left")
             self._rows[key] = value_label
@@ -4371,27 +4498,45 @@ def _settings_file() -> str:
     return os.path.join(base, "SpriteEdit", "settings.json")
 
 
-def _load_theme_pref() -> str:
+def _load_settings() -> dict:
     try:
-        with open(_settings_file(), "r", encoding="utf-8") as handle:
-            name = json.load(handle).get("theme", "amber")
-        return name if name in THEMES else "amber"
+        with open(_settings_file(), "r", encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
     except Exception:
-        return "amber"
+        return {}
 
 
-def _save_theme_pref(name: str) -> None:
+def _save_settings(**updates) -> None:
+    data = _load_settings()
+    data.update(updates)
     path = _settings_file()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as handle:
-            json.dump({"theme": name}, handle, ensure_ascii=False, indent=2)
+            json.dump(data, handle, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
 
+def _load_theme_pref() -> str:
+    name = _load_settings().get("theme", "amber")
+    return name if name in THEMES else "amber"
+
+
+def _save_theme_pref(name: str) -> None:
+    _save_settings(theme=name)
+
+
+def _load_language_pref() -> str:
+    value = _load_settings().get("language", i18n.DEFAULT)
+    # 旧版本写入的 system 已不再支持，统一回落到中文
+    return value if value in i18n.LANGUAGES else i18n.DEFAULT
+
+
 def run(initial_file: str | None = None) -> None:
     _enable_dpi_awareness()
+    i18n.set_language(_load_language_pref())
     apply_theme(_load_theme_pref())
     root = tk.Tk()
     app = App(root)
