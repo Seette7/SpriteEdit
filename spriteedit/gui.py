@@ -1860,6 +1860,7 @@ class App:
         file_menu = self._menu(bar)
         file_menu.add_command(label="新建…", accelerator="Ctrl+N", command=self.new_file)
         file_menu.add_command(label="打开精灵…", accelerator="Ctrl+O", command=self.open_sprite_dialog)
+        file_menu.add_command(label="批量导入图像…", command=self.import_frames_batch)
         file_menu.add_command(label="保存", accelerator="Ctrl+S", command=self.save)
         file_menu.add_command(label="另存为…", accelerator="Ctrl+Shift+S", command=self.save_as)
         file_menu.add_separator()
@@ -2032,6 +2033,8 @@ class App:
         self.open_btn = make_button(left, "打开", self.show_open_menu, "\uE8E5",
                                     variant="accent")
         self.open_btn.pack(side="left", padx=(8, 0))
+        self.batch_btn = make_button(left, "批量导入", self.import_frames_batch, "\uE8B9")
+        self.batch_btn.pack(side="left", padx=(8, 0))
 
         tk.Frame(left, bg=STROKE, width=1, height=20).pack(side="left", padx=12)
 
@@ -2814,7 +2817,7 @@ class App:
 
     def _update_enabled_state(self) -> None:
         has_image = self.image is not None
-        for widget in (self.close_btn, self.save_btn, self.export_btn):
+        for widget in (self.close_btn, self.save_btn, self.export_btn, self.batch_btn):
             widget.set_enabled(has_image)
         for menu in (self.transform_menu, self.filters_menu):
             self._set_menu_state(menu, has_image)
@@ -3287,11 +3290,20 @@ class App:
     # ------------------------------------------------------------------ file ops
     def _ask_open(self, types, multiple: bool = False):
         options = dict(title="打开", filetypes=types, initialdir=self.last_dir)
-        if multiple:
-            paths = filedialog.askopenfilenames(parent=self.root, **options)
-        else:
-            path = filedialog.askopenfilename(parent=self.root, **options)
-            paths = (path,) if path else ()
+        try:
+            if multiple:
+                paths = filedialog.askopenfilenames(parent=self.root, **options)
+            else:
+                path = filedialog.askopenfilename(parent=self.root, **options)
+                paths = (path,) if path else ()
+        except tk.TclError:
+            # 上次打开的目录已被移动或删除时，退回当前工作目录，避免对话框静默失败
+            options.pop("initialdir", None)
+            if multiple:
+                paths = filedialog.askopenfilenames(parent=self.root, **options)
+            else:
+                path = filedialog.askopenfilename(parent=self.root, **options)
+                paths = (path,) if path else ()
         if paths:
             self.last_dir = os.path.dirname(paths[0])
         return paths
@@ -3707,6 +3719,37 @@ class App:
             return
         self._insert_frame_image(index, frame)
         self._notice(f"已导入帧 {self.current_frame + 1} / {self.frame_count}", SUCCESS)
+
+    def import_frames_batch(self) -> None:
+        """一次选择多张图像，按顺序追加为当前文档的连续帧。"""
+        if self.image is None:
+            self.message("尚未加载图像", "请先打开精灵或导入一张图像。", "info")
+            return
+        paths = self._ask_open(IMAGE_TYPES, multiple=True)
+        if not paths:
+            return
+        fw, fh = self._frame_size()
+        images = []
+        failed = []
+        for path in paths:
+            try:
+                images.append(Image.open(path).convert("RGBA"))
+            except Exception:
+                failed.append(os.path.basename(path))
+        if failed:
+            self.message("无法导入帧", "以下文件无法读取：" + "、".join(failed), "error")
+            return
+        bad = [img for img in images if img.size != (fw, fh)]
+        if bad:
+            self.message(
+                "尺寸不匹配",
+                f"当前帧需要 {fw}×{fh}，其中 {len(bad)} 张尺寸不符"
+                f"（首张为 {bad[0].width}×{bad[0].height}）。",
+                "error",
+            )
+            return
+        self._insert_frame_images(self.frame_count, images)
+        self._notice(f"已批量导入 {len(images)} 帧", SUCCESS)
 
     def copy_frame(self, index: int) -> None:
         """复制所选帧（或指定帧）到帧剪贴板。"""
