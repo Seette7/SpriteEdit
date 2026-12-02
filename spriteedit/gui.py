@@ -8,6 +8,7 @@ import os
 import queue
 import sys
 import tempfile
+import threading
 import tkinter as tk
 import traceback
 from pathlib import Path
@@ -19,7 +20,7 @@ import d2rsprite as sp
 import i18n
 
 APP_NAME = "SpriteEdit"
-APP_TITLE = "SpriteEdit — Diablo II Resurrected Sprite Editor"
+APP_TITLE = "SpriteEdit — Sprite Editor"
 APP_VERSION = "2.0-py"
 
 
@@ -54,6 +55,12 @@ class TrMenu(tk.Menu):
 
     def add_cascade(self, cnf=None, **kw):
         return super().add_cascade(cnf or {}, **self._tr(kw))
+
+# 撤销栈上限：每步保存整张位图快照，限制步数避免大图占用过多内存
+MAX_UNDO = 30
+
+# 最近文件列表上限
+RECENT_LIMIT = 8
 
 # 字号令牌（pt）：按钮正文与提示/状态文案
 UI_BODY_PT = 10
@@ -375,6 +382,11 @@ IMAGE_TYPES = [
     ("所有文件", "*.*"),
 ]
 SPRITE_TYPES = [("精灵文件", "*.sprite"), ("所有文件", "*.*")]
+
+
+def _tr_types(types):
+    """文件对话框的类型名随当前语言翻译。"""
+    return [(i18n.t(name), pattern) for name, pattern in types]
 EXPORT_TYPES = [
     ("PNG", "*.png"),
     ("BMP", "*.bmp"),
@@ -408,6 +420,15 @@ def _pick_font(root: tk.Misc, candidates) -> str:
         if name in families:
             return name
     return "Segoe UI"
+
+
+# 各语言优先使用的系统字体，保证本地字形完整
+_LANG_FONTS = {
+    "zh": ["Microsoft YaHei UI", "微软雅黑"],
+    "zh-TW": ["Microsoft JhengHei UI", "Microsoft JhengHei"],
+    "ja": ["Yu Gothic UI", "Meiryo UI", "MS UI Gothic"],
+    "ko": ["Malgun Gothic"],
+}
 
 
 def _apply_window_style(window: tk.Misc, *, dark_title: bool = False) -> None:
@@ -696,7 +717,7 @@ class PillButton(tk.Canvas):
         self._enabled = True
         self._hover = False
         self._pressed = False
-        text_w = self._font.measure(text)
+        text_w = self._font.measure(self.text)
         icon_w = self._icon_font.measure(self.icon) + gap if self.icon else 0
         width = 1 if stretch else pad_x * 2 + icon_w + text_w
         super().__init__(master, width=width, height=height, bg=bg,
@@ -1293,7 +1314,8 @@ class FrameStrip(tk.Frame):
         super().__init__(master, bg=STRIP_BG, height=self.HEIGHT)
         self.pack_propagate(False)
         self.app = app
-        self._images = []
+        self._images: dict[int, ImageTk.PhotoImage] = {}
+        self._checker = None
         self._signature = None
         self._hover = None
         self._offset = 0
@@ -1341,7 +1363,7 @@ class FrameStrip(tk.Frame):
     def refresh(self, force=False):
         image = self.app.image
         if image is None:
-            self._images = []
+            self._images = {}
             self._signature = None
             self.header.delete("all")
             self.view.delete("all")
@@ -1349,30 +1371,36 @@ class FrameStrip(tk.Frame):
         signature = (id(image), image.size, self.app.frame_count)
         if force or signature != self._signature:
             self._signature = signature
-            self._build_thumbnails()
+            # 图像对象变化时丢弃旧缩略图，之后仅按可见区域按需重建
+            self._images = {}
         self._ensure_visible()
         self._redraw()
 
-    def _build_thumbnails(self):
-        self._images = []
-        frame_count = self.app.frame_count
-        if frame_count <= 0:
-            return
+    def _thumb(self, index):
+        """按需生成帧缩略图并缓存，避免一次性处理整个条带。"""
+        photo = self._images.get(index)
+        if photo is not None:
+            return photo
+        image = self.app.image
+        if image is None:
+            return None
         fw, fh = self.app._frame_size()
-        if fw <= 0 or fh <= 0:
-            return
-        checker = _make_checkerboard(self.THUMB, self.THUMB, 7)
-        for index in range(frame_count):
-            frame = self.app.image.crop((index * fw, 0, (index + 1) * fw, fh))
-            scale = min(self.THUMB / fw, self.THUMB / fh)
-            width = max(1, int(round(fw * scale)))
-            height = max(1, int(round(fh * scale)))
-            resample = Image.NEAREST if scale >= 1 else Image.LANCZOS
-            scaled = frame.resize((width, height), resample)
-            tile = checker.copy()
-            tile.paste(scaled, ((self.THUMB - width) // 2,
-                                (self.THUMB - height) // 2), scaled)
-            self._images.append(ImageTk.PhotoImage(tile))
+        if fw <= 0 or fh <= 0 or index >= self.app.frame_count:
+            return None
+        if self._checker is None:
+            self._checker = _make_checkerboard(self.THUMB, self.THUMB, 7)
+        frame = image.crop((index * fw, 0, (index + 1) * fw, fh))
+        scale = min(self.THUMB / fw, self.THUMB / fh)
+        width = max(1, int(round(fw * scale)))
+        height = max(1, int(round(fh * scale)))
+        resample = Image.NEAREST if scale >= 1 else Image.LANCZOS
+        scaled = frame.resize((width, height), resample)
+        tile = self._checker.copy()
+        tile.paste(scaled, ((self.THUMB - width) // 2,
+                            (self.THUMB - height) // 2), scaled)
+        photo = ImageTk.PhotoImage(tile)
+        self._images[index] = photo
+        return photo
 
     def set_current(self, index):
         self._ensure_visible()
@@ -1465,8 +1493,9 @@ class FrameStrip(tk.Frame):
                               fill=ACCENT if selected else TEXT_TERTIARY,
                               font=(self.app.ui_font, 9,
                                     "bold" if current else "normal"))
-        if index < len(self._images):
-            self.view.create_image(x, y, anchor="nw", image=self._images[index])
+        photo = self._thumb(index)
+        if photo is not None:
+            self.view.create_image(x, y, anchor="nw", image=photo)
         if current:
             outline, width = ACCENT, 2
         elif selected:
@@ -1773,14 +1802,7 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         self._language_pref = _load_language_pref()
-        self.ui_font = _pick_font(root, ["Microsoft YaHei UI", "微软雅黑",
-                                         "Segoe UI Variable Text", "Segoe UI"])
-        self.display_font = _pick_font(root, ["Microsoft YaHei UI", "微软雅黑",
-                                              "Segoe UI Variable Display", "Segoe UI"])
-        self.icon_font = _pick_font(root, ["Segoe MDL2 Assets", "Segoe Fluent Icons"])
-        self.has_icon_font = self.icon_font in ("Segoe MDL2 Assets", "Segoe Fluent Icons")
-        # 菜单栏与下拉菜单使用专门的中文字体，避免 Segoe UI 回退字形在高 DPI 下发虚
-        self.menu_font = _pick_font(root, ["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"])
+        self._choose_fonts()
 
         self.image: Image.Image | None = None
         self.info: sp.SpriteInfo | None = None
@@ -1808,6 +1830,7 @@ class App:
         self._drop_queue: queue.Queue = queue.Queue()
         self._undo_stack: list[tuple] = []
         self._frame_clip: list[Image.Image] | None = None
+        self._save_busy = False
         self.selected_frames: set[int] = set()
         self._frame_anchor = 0
 
@@ -1947,6 +1970,56 @@ class App:
         )
         style.configure("TSeparator", background=BORDER)
 
+    def _choose_fonts(self) -> None:
+        """按当前界面语言选择字体；启动与切换语言重建时都会调用。"""
+        lang_fonts = _LANG_FONTS.get(self._language_pref, [])
+        self.ui_font = _pick_font(self.root, lang_fonts + ["Microsoft YaHei UI", "微软雅黑",
+                                                           "Segoe UI Variable Text", "Segoe UI"])
+        self.display_font = _pick_font(self.root, lang_fonts + ["Microsoft YaHei UI", "微软雅黑",
+                                                                "Segoe UI Variable Display", "Segoe UI"])
+        self.icon_font = _pick_font(self.root, ["Segoe MDL2 Assets", "Segoe Fluent Icons"])
+        self.has_icon_font = self.icon_font in ("Segoe MDL2 Assets", "Segoe Fluent Icons")
+        # 菜单栏与下拉菜单使用当前语言的字体，避免回退字形在高 DPI 下发虚
+        self.menu_font = _pick_font(self.root, lang_fonts + ["Microsoft YaHei UI", "Microsoft YaHei",
+                                                             "Segoe UI"])
+
+    def _refresh_recent_menu(self) -> None:
+        menu = getattr(self, "recent_menu", None)
+        if menu is None:
+            return
+        menu.delete(0, "end")
+        paths = _load_recent()
+        if not paths:
+            menu.add_command(label="—", state="disabled")
+            return
+        for path in paths:
+            menu.add_command(label=self._recent_label(path),
+                             command=lambda p=path: self._open_recent(p))
+        menu.add_separator()
+        menu.add_command(label="清除最近文件", command=self._clear_recent)
+
+    @staticmethod
+    def _recent_label(path: str) -> str:
+        name = os.path.basename(path)
+        folder = os.path.dirname(path)
+        return f"{name}    ({folder})" if folder else name
+
+    def _open_recent(self, path: str) -> None:
+        if not os.path.isfile(path):
+            self.message("文件不存在", path, "error")
+            _forget_recent(path)
+            self._refresh_recent_menu()
+            return
+        self.open_sprite(path)
+
+    def _clear_recent(self) -> None:
+        _save_settings(recent=[])
+        self._refresh_recent_menu()
+
+    def _remember_recent(self, path: str) -> None:
+        _remember_recent(path)
+        self._refresh_recent_menu()
+
     def _menu(self, parent: tk.Misc) -> tk.Menu:
         return TrMenu(parent, tearoff=0)
 
@@ -1959,8 +2032,12 @@ class App:
         file_menu.add_command(label="新建…", accelerator="Ctrl+N", command=self.new_file)
         file_menu.add_command(label="打开精灵…", accelerator="Ctrl+O", command=self.open_sprite_dialog)
         file_menu.add_command(label="批量导入图像…", command=self.import_frames_batch)
+        self.recent_menu = self._menu(bar)
+        file_menu.add_cascade(label="最近文件", menu=self.recent_menu)
+        self._refresh_recent_menu()
         file_menu.add_command(label="保存", accelerator="Ctrl+S", command=self.save)
         file_menu.add_command(label="另存为…", accelerator="Ctrl+Shift+S", command=self.save_as)
+        file_menu.add_command(label="另存为 DXT5…", command=self.save_as_dxt5)
         file_menu.add_separator()
         file_menu.add_command(label="选择目录…", command=self.choose_folder)
         file_menu.add_separator()
@@ -1992,13 +2069,13 @@ class App:
         view.add_separator()
         view.add_command(label="切换主题", accelerator="Ctrl+T",
                          command=self.toggle_theme)
-        view.add_separator()
-        language = self._menu(view)
+
+        language_menu = self._menu(bar)
         for code, name in i18n.LANGUAGES.items():
             mark = "✓ " if code == self._language_pref else "   "
-            language.add_command(label=mark + name,
-                                 command=lambda c=code: self.set_language(c))
-        view.add_cascade(label="语言", menu=language)
+            language_menu.add_command(label=mark + name,
+                                      command=lambda c=code: self.set_language(c))
+        self.language_menu = language_menu
 
         help_menu = self._menu(bar)
         help_menu.add_command(label="关于 SpriteEdit", command=self.show_about)
@@ -2012,6 +2089,7 @@ class App:
             ("变换", transform),
             ("滤镜", filters),
             ("视图", view),
+            ("语言", language_menu),
             ("关于", help_menu),
         ):
             self._menubar_button(bar, label, menu)
@@ -2348,8 +2426,6 @@ class App:
 
         header = tk.Frame(side, bg=SIDEBAR_BG)
         header.pack(fill="x", padx=(14, 10), pady=(14, 8))
-        TrLabel(header, text="目录", bg=SIDEBAR_BG, fg=TEXT,
-                 font=(self.display_font, 11, "bold"), anchor="w").pack(side="left")
 
         icon_font = (self.icon_font, 10) if self.has_icon_font else None
         self.refresh_btn = PillButton(
@@ -2370,6 +2446,17 @@ class App:
         self.up_btn.pack(side="right", padx=(0, 4))
         self.up_btn.set_enabled(False)
 
+        # 标题最后打包：空间不足时压缩标题，而不是截断右侧按钮文字
+        self.folder_title = TrLabel(header, text="目录", bg=SIDEBAR_BG, fg=TEXT,
+                                    font=(self.display_font, 11, "bold"), anchor="w")
+        self.folder_title.pack(side="left")
+
+        # 部分语言的按钮文字更长，按实际需求放宽侧栏，避免被裁切
+        needed = (self.folder_title.winfo_reqwidth() + self.up_btn.winfo_reqwidth()
+                  + self.refresh_btn.winfo_reqwidth() + 14 + 10 + 12)
+        if needed > 252:
+            side.configure(width=min(needed, 300))
+
         tk.Frame(side, bg=STROKE, height=1).pack(fill="x", padx=14, pady=(8, 0))
 
         bottom = tk.Frame(side, bg=SIDEBAR_BG)
@@ -2380,6 +2467,9 @@ class App:
             font=(self.ui_font, UI_HINT_PT), anchor="w",
         )
         self.folder_hint.pack(fill="x")
+        # 长文种（日/俄等）提示语较长，按侧栏宽度换行而不是被截断
+        bottom.bind("<Configure>",
+                    lambda e: self.folder_hint.configure(wraplength=max(60, e.width - 4)))
 
         list_wrap = tk.Frame(side, bg=SIDEBAR_BG)
         list_wrap.pack(fill="both", expand=True, padx=(6, 2), pady=(6, 0))
@@ -2465,7 +2555,8 @@ class App:
                 self._folder_entries.append((entry.path, False, entry.name))
                 files += 1
 
-        self.folder_hint.configure(text=f"{files} 个文件 · 双击打开")
+        self.folder_hint.configure(
+            text=i18n.tn("{0} 个文件 · 双击打开", files, files))
         if self.path:
             self._select_in_folder(self.path)
         self._draw_folder_list()
@@ -2491,11 +2582,14 @@ class App:
         if not rows:
             if not self.folder or not os.path.isdir(self.folder):
                 canvas.create_text(14, 20, anchor="nw", text=i18n.t("未选择目录"),
+                                   width=max(40, width - 28),
                                    fill=TEXT_TERTIARY, font=(self.ui_font, 10))
                 canvas.create_text(14, 46, anchor="nw", text=i18n.t("点击「打开」选择文件或文件夹"),
+                                   width=max(40, width - 28),
                                    fill=TEXT_TERTIARY, font=(self.ui_font, UI_HINT_PT))
             else:
                 canvas.create_text(14, 20, anchor="nw", text=i18n.t("该目录下没有可显示的文件"),
+                                   width=max(40, width - 28),
                                    fill=TEXT_TERTIARY, font=(self.ui_font, UI_HINT_PT))
             return
         chevron_font = (self.icon_font, 8) if self.has_icon_font else (self.ui_font, 10)
@@ -2903,9 +2997,13 @@ class App:
             size_text += f"   单帧 {fw} × {fh}"
         self.size_label.configure(text=size_text)
         if self.frame_count > 1:
-            text = f"帧 {self.current_frame + 1} / {self.frame_count}"
-            if len(self.selected_frames) > 1:
-                text += f"  已选 {len(self.selected_frames)} 帧"
+            selected = len(self.selected_frames)
+            if selected > 1:
+                text = i18n.tn("帧 {0} / {1}  已选 {2} 帧", selected,
+                               self.current_frame + 1, self.frame_count, selected)
+            else:
+                text = i18n.t("帧 {0} / {1}").format(self.current_frame + 1,
+                                                     self.frame_count)
             self.frame_label.configure(text=text)
         else:
             self.frame_label.configure(text="")
@@ -3172,6 +3270,7 @@ class App:
         for child in list(self.root.winfo_children()):
             child.destroy()
         self.root.configure(bg=BG)
+        self._choose_fonts()
         self._apply_tk_options()
         self._build_styles()
         self._build_menu()
@@ -3408,7 +3507,8 @@ class App:
 
     # ------------------------------------------------------------------ file ops
     def _ask_open(self, types, multiple: bool = False):
-        options = dict(title=i18n.t("打开"), filetypes=types, initialdir=self.last_dir)
+        options = dict(title=i18n.t("打开"), filetypes=_tr_types(types),
+                       initialdir=self.last_dir)
         try:
             if multiple:
                 paths = filedialog.askopenfilenames(parent=self.root, **options)
@@ -3431,7 +3531,7 @@ class App:
         path = filedialog.asksaveasfilename(
             parent=self.root,
             title=i18n.t("保存"),
-            filetypes=types,
+            filetypes=_tr_types(types),
             defaultextension=default_ext,
             initialfile=initial,
             initialdir=self.last_dir,
@@ -3469,6 +3569,7 @@ class App:
         self._frame_anchor = 0
         self._undo_stack.clear()
         self._set_image(image, info=info, fit=True)
+        self._remember_recent(path)
         version = "RGBA" if info.version == 31 else "DXT5"
         self._notice(f"已打开 {os.path.basename(path)} · v{info.version} ({version})", SUCCESS)
         self._sync_folder_with(path)
@@ -3532,13 +3633,14 @@ class App:
         if source is not None:
             self._notice(f"已新建 {width}×{height} 精灵并导入图片", SUCCESS)
         else:
-            self._notice(f"已新建 {width}×{height} · {frames} 帧的空白精灵", SUCCESS)
+            self._notice(i18n.tn("已新建 {0}×{1} · {2} 帧的空白精灵", frames,
+                                 width, height, frames), SUCCESS)
 
     def _ask_new_sprite(self):
         dialog = tk.Toplevel(self.root)
         dialog.withdraw()
         dialog.configure(bg=BG)
-        dialog.title("新建 .sprite")
+        dialog.title(i18n.t("新建 .sprite"))
         dialog.resizable(False, False)
         dialog.transient(self.root)
         result = {"value": None}
@@ -3589,7 +3691,8 @@ class App:
 
         def pick_image() -> None:
             path = filedialog.askopenfilename(
-                parent=dialog, title=i18n.t("选择图片新建精灵"), filetypes=IMAGE_TYPES,
+                parent=dialog, title=i18n.t("选择图片新建精灵"),
+                filetypes=_tr_types(IMAGE_TYPES),
                 initialdir=self.last_dir or "",
             )
             if not path:
@@ -3675,17 +3778,87 @@ class App:
             return
         self._write_sprite(path)
 
-    def _write_sprite(self, path: str) -> None:
-        try:
-            main_path, lowend_path = sp.write_sprite_with_lowend(path, self.image, self.frame_count)
-        except Exception as exc:
-            self.message("保存失败", str(exc), "error")
+    def save_as_dxt5(self) -> None:
+        """另存为 DXT5（v61）压缩精灵，同时生成半尺寸 lowend 文件。"""
+        if self.image is None:
+            self.message("尚未加载图像", "请先打开精灵或导入一张图像。", "info")
             return
+        initial = os.path.basename(self.path) if self.path else "sprite.sprite"
+        path = self._ask_save(SPRITE_TYPES, ".sprite", initial)
+        if not path:
+            return
+        self._write_sprite(path, version=sp.VERSION_DXT5)
+
+    def _write_sprite(self, path: str, version: int = sp.VERSION_RGBA) -> None:
+        if self._save_busy:
+            return
+        pixels = self.image.width * self.image.height
+        threshold = 2_000_000 if version == sp.VERSION_DXT5 else 6_000_000
+        if pixels < threshold:
+            try:
+                main_path, lowend_path = sp.write_sprite_with_lowend(
+                    path, self.image, self.frame_count, version=version)
+            except Exception as exc:
+                self.message("保存失败", str(exc), "error")
+                return
+            self._finish_save(main_path, lowend_path, version)
+            return
+        self._write_sprite_async(path, version)
+
+    def _write_sprite_async(self, path: str, version: int) -> None:
+        """大文件保存：后台线程写盘，主线程显示进度对话框。"""
+        self._save_busy = True
+        dialog = SaveProgress(self, os.path.basename(path))
+        messages: queue.Queue = queue.Queue()
+        image = self.image
+        frame_count = self.frame_count
+
+        def work() -> None:
+            try:
+                main_path, lowend_path = sp.write_sprite_with_lowend(
+                    path, image, frame_count, version=version,
+                    progress=lambda value: messages.put(("progress", value)))
+                messages.put(("done", main_path, lowend_path))
+            except Exception as exc:  # noqa: BLE001
+                messages.put(("error", exc))
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def poll() -> None:
+            try:
+                while True:
+                    message = messages.get_nowait()
+                    if message[0] == "progress":
+                        dialog.set(message[1])
+                    elif message[0] == "error":
+                        dialog.close()
+                        self._save_busy = False
+                        self.message("保存失败", str(message[1]), "error")
+                        return
+                    else:
+                        dialog.close()
+                        self._save_busy = False
+                        self._finish_save(message[1], message[2], version)
+                        return
+            except queue.Empty:
+                pass
+            self.root.after(50, poll)
+
+        self.root.after(50, poll)
+
+    def _finish_save(self, main_path, lowend_path, version: int) -> None:
         self.path = str(main_path)
         self.dirty = False
         self._update_title()
         self._update_status()
-        self._notice(f"已保存 {main_path.name} 与 {lowend_path.name}", SUCCESS)
+        if lowend_path is None:
+            text = i18n.t("已保存 {0}").format(main_path.name)
+        else:
+            text = i18n.t("已保存 {0} 与 {1}").format(main_path.name, lowend_path.name)
+        if version == sp.VERSION_DXT5:
+            text += " (DXT5)"
+        self._notice(text, SUCCESS)
+        self._remember_recent(str(main_path))
 
     def show_save_menu(self) -> None:
         """点击保存按钮的小箭头：弹出含「另存为」的菜单。"""
@@ -3693,6 +3866,7 @@ class App:
         if menu is None:
             menu = self._menu(self.root)
             menu.add_command(label="另存为…", command=self.save_as)
+            menu.add_command(label="另存为 DXT5…", command=self.save_as_dxt5)
             self.save_menu = menu
         btn = self.save_btn
         x = btn.winfo_rootx()
@@ -3862,13 +4036,13 @@ class App:
         if bad:
             self.message(
                 "尺寸不匹配",
-                f"当前帧需要 {fw}×{fh}，其中 {len(bad)} 张尺寸不符"
-                f"（首张为 {bad[0].width}×{bad[0].height}）。",
+                i18n.tn("当前帧需要 {0}×{1}，其中 {2} 张尺寸不符（首张为 {3}×{4}）。",
+                        len(bad), fw, fh, len(bad), bad[0].width, bad[0].height),
                 "error",
             )
             return
         self._insert_frame_images(self.frame_count, images)
-        self._notice(f"已批量导入 {len(images)} 帧", SUCCESS)
+        self._notice(i18n.tn("已批量导入 {0} 帧", len(images), len(images)), SUCCESS)
 
     def copy_frame(self, index: int) -> None:
         """复制所选帧（或指定帧）到帧剪贴板。"""
@@ -3880,21 +4054,54 @@ class App:
         self._frame_clip = [
             self.image.crop((fw * i, 0, fw * (i + 1), fh)).copy() for i in indices
         ]
+        # 同步到系统剪贴板，便于在其他 SpriteEdit 实例或图像程序中粘贴
+        try:
+            import clipboard_image
+            if len(self._frame_clip) == 1:
+                clip_image = self._frame_clip[0]
+            else:
+                clip_image = Image.new("RGBA", (fw * len(self._frame_clip), fh),
+                                       (0, 0, 0, 0))
+                for offset, frame in enumerate(self._frame_clip):
+                    clip_image.paste(frame, (fw * offset, 0))
+            clipboard_image.write_image(clip_image)
+        except Exception:
+            pass
         if len(indices) > 1:
-            self._notice(f"已复制 {len(indices)} 帧", SUCCESS)
+            self._notice(i18n.tn("已复制 {0} 帧", len(indices), len(indices)), SUCCESS)
         else:
             self._notice(f"已复制帧 {indices[0] + 1}", SUCCESS)
+
+    def _clipboard_frames(self) -> list[Image.Image] | None:
+        """从系统剪贴板读取帧；条带宽度能被帧宽整除时拆分为多帧。"""
+        try:
+            import clipboard_image
+            image = clipboard_image.read_image()
+        except Exception:
+            return None
+        if image is None:
+            return None
+        fw, fh = self._frame_size()
+        if fw > 0 and fh > 0 and image.height == fh and image.width % fw == 0:
+            count = image.width // fw
+            return [image.crop((i * fw, 0, (i + 1) * fw, fh))
+                    for i in range(count)]
+        return [image]
 
     def paste_frame(self, index: int) -> None:
         """把帧剪贴板中的帧插入到指定位置。"""
         if self.image is None:
             self.message("尚未加载图像", "请先打开精灵或导入一张图像。", "info")
             return
-        if not self._frame_clip:
+        frames = self._clipboard_frames()
+        if not frames:
+            frames = self._frame_clip
+        if not frames:
             self.message("没有可粘贴的帧", "请先按 Ctrl+C 复制当前帧。", "info")
             return
+        self._frame_clip = frames
         fw, fh = self._frame_size()
-        for frame in self._frame_clip:
+        for frame in frames:
             if frame.size != (fw, fh):
                 self.message(
                     "尺寸不匹配",
@@ -3903,8 +4110,9 @@ class App:
                     "error",
                 )
                 return
-        self._insert_frame_images(index, self._frame_clip)
-        self._notice(f"已粘贴 {len(self._frame_clip)} 帧", SUCCESS)
+        self._insert_frame_images(index, frames)
+        count = len(frames)
+        self._notice(i18n.tn("已粘贴 {0} 帧", count, count), SUCCESS)
 
     def _insert_frame_images(self, index: int, frames: list[Image.Image]) -> None:
         """把若干帧插入到指定位置（单条撤销记录）。"""
@@ -3963,7 +4171,8 @@ class App:
         self.path = None
         self.dirty = True
         self._set_image(strip, info=None, fit=True)
-        self._notice(f"已合成 {len(images)} 帧 · 单帧 {first[0]}×{first[1]}", SUCCESS)
+        self._notice(i18n.tn("已合成 {0} 帧 · 单帧 {1}×{2}", len(images),
+                             len(images), first[0], first[1]), SUCCESS)
 
     def bulk_import(self) -> None:
         paths = self._ask_open(IMAGE_TYPES, multiple=True)
@@ -3979,9 +4188,11 @@ class App:
                 converted += 1
             except Exception:
                 failures.append(os.path.basename(path))
-        text = f"已转换 {converted} 张图像为 .sprite。"
         if failures:
-            text += "\n失败：" + "、".join(failures)
+            text = i18n.tn("已转换 {0} 张图像为 .sprite。\n失败：{1}", converted,
+                           converted, ", ".join(failures))
+        else:
+            text = i18n.tn("已转换 {0} 张图像为 .sprite。", converted, converted)
         self.message("批量导入完成", text, "success" if not failures else "info")
 
     def bulk_export(self) -> None:
@@ -4003,9 +4214,11 @@ class App:
                 converted += 1
             except Exception:
                 failures.append(os.path.basename(path))
-        text = f"已将 {converted} 个精灵导出为 BMP。"
         if failures:
-            text += "\n失败：" + "、".join(failures)
+            text = i18n.tn("已将 {0} 个精灵导出为 BMP。\n失败：{1}", converted,
+                           converted, ", ".join(failures))
+        else:
+            text = i18n.tn("已将 {0} 个精灵导出为 BMP。", converted, converted)
         self.message("批量导出完成", text, "success" if not failures else "info")
 
     def export_frame(self) -> None:
@@ -4050,7 +4263,7 @@ class App:
         except Exception as exc:
             self.message("导出失败", str(exc), "error")
             return
-        self._notice(f"已导出 {self.frame_count} 帧", SUCCESS)
+        self._notice(i18n.tn("已导出 {0} 帧", self.frame_count, self.frame_count), SUCCESS)
 
     # ------------------------------------------------------------------ edit ops
     def _map_frames(self, operation) -> Image.Image | None:
@@ -4083,7 +4296,7 @@ class App:
         self._update_title()
         self._update_status()
         self.fit_to_window()
-        suffix = (i18n.t("（全部 {0} 帧）").format(self.frame_count)
+        suffix = (i18n.tn("（全部 {0} 帧）", self.frame_count, self.frame_count)
                   if self.frame_count > 1 else "")
         self._notice(f"已旋转 {degrees}°{suffix}", SUCCESS)
 
@@ -4098,7 +4311,7 @@ class App:
         self._update_title()
         self._update_status()
         self._schedule_render(0)
-        suffix = (i18n.t("（全部 {0} 帧）").format(self.frame_count)
+        suffix = (i18n.tn("（全部 {0} 帧）", self.frame_count, self.frame_count)
                   if self.frame_count > 1 else "")
         base = "已水平翻转" if direction == "h" else "已垂直翻转"
         self._notice(i18n.t(base) + suffix, SUCCESS)
@@ -4110,7 +4323,13 @@ class App:
             self.image.copy(), self.frame_count, self.current_frame,
             self.dirty, self.path, self.info,
         ))
+        self._trim_undo()
         self._sync_undo_hint()
+
+    def _trim_undo(self) -> None:
+        overflow = len(self._undo_stack) - MAX_UNDO
+        if overflow > 0:
+            del self._undo_stack[:overflow]
 
     def _sync_undo_hint(self) -> None:
         if not hasattr(self, "undo_hint"):
@@ -4141,7 +4360,8 @@ class App:
             self.fit_to_window()
         else:
             self._schedule_render(0)
-        self._notice(f"已撤销（还可撤销 {len(self._undo_stack)} 步）", SUCCESS)
+        steps = len(self._undo_stack)
+        self._notice(i18n.tn("已撤销（还可撤销 {0} 步）", steps, steps), SUCCESS)
         self._sync_undo_hint()
 
     def add_blank_frame(self, *, at_end: bool = False) -> None:
@@ -4211,7 +4431,8 @@ class App:
         self._update_title()
         self._update_status()
         self._schedule_render(0)
-        self._notice(f"已删除帧 {index + 1}（剩余 {self.frame_count} 帧）", SUCCESS)
+        self._notice(i18n.tn("已删除帧 {0}（剩余 {1} 帧）", self.frame_count,
+                             index + 1, self.frame_count), SUCCESS)
 
     def delete_frames(self, indices: list[int]) -> None:
         """一次删除多帧（单条撤销记录）。"""
@@ -4245,7 +4466,8 @@ class App:
         self._update_title()
         self._update_status()
         self._schedule_render(0)
-        self._notice(f"已删除 {len(targets)} 帧（剩余 {self.frame_count} 帧）", SUCCESS)
+        self._notice(i18n.tn("已删除 {0} 帧（剩余 {1} 帧）", len(targets),
+                             len(targets), self.frame_count), SUCCESS)
 
     def _apply_to_current_frame(self, operation) -> bool:
         """只修改当前帧；单帧文件等同于修改整张图。"""
@@ -4346,7 +4568,7 @@ class HsvEditor(tk.Toplevel):
         self._job = None
         self._committed = False
 
-        self.title("色相 / 饱和度")
+        self.title(i18n.t("色相 / 饱和度"))
         self.configure(bg=BG)
         self.resizable(False, False)
         self.transient(app.root)
@@ -4366,7 +4588,8 @@ class HsvEditor(tk.Toplevel):
             scope = "全部帧"
         else:
             scope = "当前图像"
-        TrLabel(body, text=f"实时预览，确认后应用到{scope}。", bg=BG, fg=TEXT_SECONDARY,
+        TrLabel(body, text=i18n.t("实时预览，确认后应用到{0}。").format(i18n.t(scope)),
+                bg=BG, fg=TEXT_SECONDARY,
                  font=(app.ui_font, 10), anchor="w").pack(anchor="w", pady=(4, 16))
 
         self._rows = {}
@@ -4468,6 +4691,7 @@ class HsvEditor(tk.Toplevel):
         count, frame, dirty = self._start_state
         self.app._undo_stack.append((self.base.copy(), count, frame, dirty,
                                      self.app.path, self.app.info))
+        self.app._trim_undo()
         self._committed = True
         self.app.dirty = True
         self.app._update_title()
@@ -4486,6 +4710,53 @@ class HsvEditor(tk.Toplevel):
 
     def _finish(self) -> None:
         self.app._hsv_editor = None
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
+
+class SaveProgress(tk.Toplevel):
+    """大文件保存时的模态进度提示。"""
+
+    BAR_WIDTH = 320
+    BAR_HEIGHT = 6
+
+    def __init__(self, app: "App", name: str):
+        super().__init__(app.root)
+        self.app = app
+        self.withdraw()
+        self.overrideredirect(True)
+        self.configure(bg=BORDER)
+        self.transient(app.root)
+        self.attributes("-topmost", True)
+
+        body = tk.Frame(self, bg=BG, padx=22, pady=18)
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+        TrLabel(body, text=i18n.t("正在保存 {0}").format(name), bg=BG, fg=TEXT,
+                 font=(app.ui_font, 10, "bold"), anchor="w",
+                 wraplength=self.BAR_WIDTH).pack(fill="x")
+        self._canvas = tk.Canvas(body, width=self.BAR_WIDTH, height=self.BAR_HEIGHT,
+                                 bg=SURFACE_ALT, highlightthickness=0, bd=0)
+        self._canvas.pack(fill="x", pady=(14, 0))
+        self._bar = self._canvas.create_rectangle(
+            0, 0, 0, self.BAR_HEIGHT, fill=ACCENT, outline="")
+
+        self.update_idletasks()
+        width = max(360, self.winfo_reqwidth())
+        app._center(self, width, self.winfo_reqheight())
+        self.deiconify()
+        self.lift()
+        self.grab_set()
+
+    def set(self, fraction: float) -> None:
+        fraction = max(0.0, min(1.0, fraction))
+        width = self._canvas.winfo_width() or self.BAR_WIDTH
+        self._canvas.coords(self._bar, 0, 0, width * fraction, self.BAR_HEIGHT)
+        self.update_idletasks()
+
+    def close(self) -> None:
         try:
             self.grab_release()
         except Exception:
@@ -4519,6 +4790,31 @@ def _save_settings(**updates) -> None:
         pass
 
 
+def _load_recent() -> list[str]:
+    data = _load_settings().get("recent")
+    if not isinstance(data, list):
+        return []
+    result: list[str] = []
+    for item in data:
+        if isinstance(item, str) and item and item not in result:
+            result.append(item)
+    return result[:RECENT_LIMIT]
+
+
+def _remember_recent(path: str) -> None:
+    target = os.path.abspath(path)
+    paths = [p for p in _load_recent()
+             if os.path.normcase(p) != os.path.normcase(target)]
+    paths.insert(0, target)
+    _save_settings(recent=paths[:RECENT_LIMIT])
+
+
+def _forget_recent(path: str) -> None:
+    target = os.path.normcase(os.path.abspath(path))
+    _save_settings(recent=[p for p in _load_recent()
+                           if os.path.normcase(os.path.abspath(p)) != target])
+
+
 def _load_theme_pref() -> str:
     name = _load_settings().get("theme", "amber")
     return name if name in THEMES else "amber"
@@ -4529,9 +4825,13 @@ def _save_theme_pref(name: str) -> None:
 
 
 def _load_language_pref() -> str:
-    value = _load_settings().get("language", i18n.DEFAULT)
-    # 旧版本写入的 system 已不再支持，统一回落到中文
-    return value if value in i18n.LANGUAGES else i18n.DEFAULT
+    value = _load_settings().get("language")
+    if value in i18n.LANGUAGES:
+        return value
+    # 首次启动（或旧版本写入的 system）按系统语言选择，非中/英/韩系统回落中文
+    detected = i18n.system_language()
+    _save_settings(language=detected)
+    return detected
 
 
 def run(initial_file: str | None = None) -> None:
