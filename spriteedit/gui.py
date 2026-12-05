@@ -37,8 +37,6 @@ class TrLabel(tk.Label):
             kw["text"] = i18n.t(kw["text"])
         return super().configure(cnf, **kw)
 
-    config = configure
-
 
 class TrMenu(tk.Menu):
     """按当前语言翻译菜单项标签。"""
