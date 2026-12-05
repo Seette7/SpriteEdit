@@ -42,13 +42,20 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --name SpriteEdit
 ## 目录结构
 
 ```
-spriteedit/            源码（main.py / gui.py / d2rsprite.py / i18n.py / clipboard_image.py / icon.ico）
-UI设计说明.md           界面设计说明
-UI设计验收报告.md       验收报告与回归用例
-ui-acceptance-shots/   验收截图
-ui-mockups/            帧缩略图条设计稿
-设计提案/              主题与字体方案稿
+spriteedit/                   源码（main.py / gui.py / d2rsprite.py / i18n.py / clipboard_image.py / icon.ico）
+docs/UI设计说明.md             界面设计说明
+docs/UI设计验收报告.md         验收报告与回归用例
+docs/ui-acceptance-shots/     验收截图
+docs/ui-mockups/              帧缩略图条设计稿
+docs/设计提案/                 主题与字体方案稿
 ```
+
+## 文档
+
+- [UI 设计说明](docs/UI设计说明.md)
+- [UI 设计验收报告](docs/UI设计验收报告.md)
+- [验收截图](docs/ui-acceptance-shots)
+- [缩略图条设计稿](docs/ui-mockups)
 
 ## 快捷键
 

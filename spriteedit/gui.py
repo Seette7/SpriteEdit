@@ -21,7 +21,6 @@ import i18n
 
 APP_NAME = "SpriteEdit"
 APP_TITLE = "SpriteEdit — Sprite Editor"
-APP_VERSION = "2.0-py"
 
 
 class TrLabel(tk.Label):
@@ -1401,10 +1400,6 @@ class FrameStrip(tk.Frame):
         photo = ImageTk.PhotoImage(tile)
         self._images[index] = photo
         return photo
-
-    def set_current(self, index):
-        self._ensure_visible()
-        self._redraw()
 
     def _viewport(self):
         return max(1, self.view.winfo_width())
@@ -3921,11 +3916,6 @@ class App:
             return
         self._notice(f"已导出 {os.path.basename(path)}", SUCCESS)
 
-    def import_image(self) -> None:
-        paths = self._ask_open(IMAGE_TYPES)
-        if paths:
-            self._load_image_file(paths[0])
-
     def _load_image_file(self, path: str) -> bool:
         if not self._confirm_discard():
             return False
@@ -4143,84 +4133,6 @@ class App:
         """把一帧图像插入到指定位置（可撤销）。"""
         self._insert_frame_images(index, [frame])
 
-    def combine_frames(self) -> None:
-        if not self._confirm_discard():
-            return
-        paths = self._ask_open(IMAGE_TYPES, multiple=True)
-        if not paths:
-            return
-        images = []
-        try:
-            for path in paths:
-                images.append(Image.open(path).convert("RGBA"))
-        except Exception as exc:
-            self.message("无法导入图像", str(exc), "error")
-            return
-        first = images[0].size
-        if any(img.size != first for img in images):
-            self.message("尺寸不一致", "所有选择的图像必须具有相同尺寸。", "error")
-            return
-        strip = Image.new("RGBA", (first[0] * len(images), first[1]), (0, 0, 0, 0))
-        for index, img in enumerate(images):
-            strip.alpha_composite(img, (first[0] * index, 0))
-        self.frame_count = len(images)
-        self.current_frame = 0
-        self.selected_frames = {0}
-        self._frame_anchor = 0
-        self.info = None
-        self.path = None
-        self.dirty = True
-        self._set_image(strip, info=None, fit=True)
-        self._notice(i18n.tn("已合成 {0} 帧 · 单帧 {1}×{2}", len(images),
-                             len(images), first[0], first[1]), SUCCESS)
-
-    def bulk_import(self) -> None:
-        paths = self._ask_open(IMAGE_TYPES, multiple=True)
-        if not paths:
-            return
-        converted = 0
-        failures = []
-        for path in paths:
-            try:
-                image = Image.open(path).convert("RGBA")
-                target = Path(path).with_suffix(".sprite")
-                sp.write_sprite(target, image, 1)
-                converted += 1
-            except Exception:
-                failures.append(os.path.basename(path))
-        if failures:
-            text = i18n.tn("已转换 {0} 张图像为 .sprite。\n失败：{1}", converted,
-                           converted, ", ".join(failures))
-        else:
-            text = i18n.tn("已转换 {0} 张图像为 .sprite。", converted, converted)
-        self.message("批量导入完成", text, "success" if not failures else "info")
-
-    def bulk_export(self) -> None:
-        paths = self._ask_open(SPRITE_TYPES, multiple=True)
-        if not paths:
-            return
-        folder = filedialog.askdirectory(parent=self.root, title=i18n.t("选择导出目录"),
-                                         initialdir=self.last_dir)
-        if not folder:
-            return
-        self.last_dir = folder
-        converted = 0
-        failures = []
-        for path in paths:
-            try:
-                image, _info = sp.read_sprite(path)
-                target = Path(folder) / (Path(path).stem + ".bmp")
-                image.convert("RGBA").save(target)
-                converted += 1
-            except Exception:
-                failures.append(os.path.basename(path))
-        if failures:
-            text = i18n.tn("已将 {0} 个精灵导出为 BMP。\n失败：{1}", converted,
-                           converted, ", ".join(failures))
-        else:
-            text = i18n.tn("已将 {0} 个精灵导出为 BMP。", converted, converted)
-        self.message("批量导出完成", text, "success" if not failures else "info")
-
     def export_frame(self) -> None:
         if self.image is None:
             self.message("尚未加载图像", "请先打开精灵或导入一张图像。", "info")
@@ -4241,29 +4153,6 @@ class App:
             self.message("导出失败", str(exc), "error")
             return
         self._notice(f"已导出帧 {index + 1}", SUCCESS)
-
-    def export_frames(self) -> None:
-        if self.image is None:
-            self.message("尚未加载图像", "请先打开精灵或导入一张图像。", "info")
-            return
-        if self.frame_count <= 1:
-            self.export_image()
-            return
-        starter = (Path(self.path).stem if self.path else "frame") + "_0.png"
-        path = self._ask_save(EXPORT_TYPES, ".png", starter)
-        if not path:
-            return
-        fw, fh = self._frame_size()
-        target = Path(path)
-        try:
-            for index in range(self.frame_count):
-                frame = self.image.crop((index * fw, 0, index * fw + fw, fh))
-                out = target.with_name(f"{target.stem}_{index}{target.suffix}")
-                _save_image(frame, str(out))
-        except Exception as exc:
-            self.message("导出失败", str(exc), "error")
-            return
-        self._notice(i18n.tn("已导出 {0} 帧", self.frame_count, self.frame_count), SUCCESS)
 
     # ------------------------------------------------------------------ edit ops
     def _map_frames(self, operation) -> Image.Image | None:
